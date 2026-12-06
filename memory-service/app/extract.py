@@ -21,7 +21,7 @@ from sqlalchemy import select, text as sql
 from sqlalchemy.orm import Session
 
 from .db import Category, Memory, SessionLocal
-from .embeddings import clean_fact, content_hash, embed_text
+from .embeddings import clean_fact, content_hash, embed_many, embed_text
 from .llm import chat_json
 from .settings import settings
 
@@ -38,6 +38,8 @@ DEFAULT_POLICY = (
 
 EXTRACT_SYSTEM = """You extract long-term memories about {user} from a conversation with an assistant.
 Each memory is one short third-person sentence. Output nothing for turns with no lasting information.
+Requests and commands to the assistant are not facts, and don't infer facts from them: "turn on the
+kitchen lights" or "set a timer for ten minutes" give an empty list, not "{user} has a kitchen".
 
 {policy}
 
@@ -119,9 +121,9 @@ def extract_facts(db: Session, user_id: str, messages: list[dict]) -> list[dict]
     slugs = [c.slug for c in cats]
     existing: list[str] = []
     try:
-        existing = [m.text for m, _ in neighbours(db, user_id, embed_text(turn), k=8, min_sim=0.3)]
+        existing = [m.text for m, _ in neighbours(db, user_id, embed_text(turn, kind="query"), k=8, min_sim=0.3)]
     except Exception as exc:  # noqa: BLE001 - context only; extraction still works without it
-        log.warning("context lookup failed: %s", type(exc).__name__)
+        log.warning("context lookup failed: %s", exc)
     schema = {
         "type": "object",
         "properties": {
@@ -215,7 +217,7 @@ def ingest(
     try:
         vec = embed_text(text)
     except Exception as exc:  # noqa: BLE001 - save anyway; backfill will embed it later
-        log.warning("embedding failed, adding without dedup: %s", type(exc).__name__)
+        log.warning("embedding failed, adding without dedup: %s", exc)
         vec = None
 
     if vec is not None:
@@ -299,21 +301,24 @@ def _apply_update(db: Session, target: Memory, merged: str, category, tags, sour
 
 # ---------- embedding backfill ----------
 
-def backfill_once(batch: int = 50) -> int:
-    done = 0
+BACKFILL_BATCH = 32
+
+
+def backfill_once(batch: int = BACKFILL_BATCH) -> int:
     with SessionLocal() as db:
         rows = db.scalars(select(Memory).where(Memory.embedding.is_(None)).limit(batch)).all()
-        for m in rows:
-            try:
-                m.embedding = embed_text(m.text)
-                done += 1
-            except Exception as exc:  # noqa: BLE001
-                log.warning("backfill stopped: %s", type(exc).__name__)
-                break
+        if not rows:
+            return 0
+        try:
+            vectors = embed_many([m.text for m in rows])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("backfill stopped: %s", exc)
+            return 0
+        for m, vec in zip(rows, vectors):
+            m.embedding = vec
         db.commit()
-    if done:
-        log.warning("backfilled %d embeddings", done)
-    return done
+    log.warning("backfilled %d embeddings", len(rows))
+    return len(rows)
 
 
 def start_backfill_thread() -> None:
@@ -321,10 +326,10 @@ def start_backfill_thread() -> None:
         time.sleep(5)
         while True:
             try:
-                while backfill_once() == 50:
+                while backfill_once() == BACKFILL_BATCH:
                     pass
             except Exception as exc:  # noqa: BLE001
-                log.warning("backfill error: %s", type(exc).__name__)
+                log.warning("backfill error: %s", exc)
             time.sleep(max(60, settings.backfill_interval_s))
 
     threading.Thread(target=loop, name="embedding-backfill", daemon=True).start()

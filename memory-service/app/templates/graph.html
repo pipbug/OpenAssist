@@ -11,8 +11,8 @@
     <span class="g-key"><span class="key mem" aria-hidden="true"></span>Memory</span>
   </div>
   <label class="g-slider" for="g-sim"><span>Similarity</span>
-    <input id="g-sim" type="range" min="0.45" max="0.85" step="0.01" value="0.55">
-    <output id="g-sim-out" for="g-sim">0.55</output></label>
+    <input id="g-sim" type="range" min="{{ sim_min }}" max="{{ sim_max }}" step="0.01" value="{{ sim_start }}">
+    <output id="g-sim-out" for="g-sim">{{ "%.2f"|format(sim_start) }}</output></label>
 </section>
 
 <div class="graph-wrap">

@@ -6,12 +6,15 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .db import Memory
+from .settings import settings
 
 MAX_NODES = 300
 TOP_K = 5
-# Facts about one person all read alike ("<name> ..."), so unrelated pairs already score ~0.46 with
-# text-embedding-3-small. Links below this floor are noise; the page starts higher (0.55).
-MIN_SIM = 0.45
+# Facts about one person all read alike ("<name> ..."), so unrelated pairs score well above zero
+# (median ~0.50 with EmbeddingGemma; other models differ). Links below this floor are noise; the
+# page's slider starts a little higher. Set GRAPH_MIN_SIM for your embedding model.
+MIN_SIM = settings.graph_min_sim
+SLIDER_STEP_UP = 0.10
 
 
 def similarity_links(vectors: list, top_k: int = TOP_K, min_sim: float = MIN_SIM) -> list[tuple[int, int, float]]:

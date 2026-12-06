@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import os
 import re
 import time
 import uuid
@@ -22,7 +24,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from .db import Category, Memory, SessionLocal, init_db
 from .embeddings import content_hash, embed_text, try_embed
 from .extract import extract_facts, ingest, start_backfill_thread
-from .graph import build_graph
+from .graph import MIN_SIM as GRAPH_MIN_SIM, SLIDER_STEP_UP, build_graph
 from .settings import settings
 
 if not settings.session_secret or len(settings.session_secret) < 32:
@@ -39,8 +41,20 @@ SOURCES = {"voice", "manual", "winston", "claude", "import"}
 UI_PAGE = 100
 
 
+log = logging.getLogger("memory.main")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    log.warning(
+        "embeddings: %s at %s; chat model: %s",
+        settings.embed_model,
+        settings.embed_base_url,
+        f"{settings.llm_model} at {settings.llm_base_url}" if settings.llm_base_url else "not set",
+    )
+    leftover = sorted(k for k in os.environ if k.startswith("OPENAI_"))
+    if leftover:
+        log.warning("ignoring %s: this service only uses local models (LLM_*, EMBED_*)", ", ".join(leftover))
     init_db()
     start_backfill_thread()
     yield
@@ -451,7 +465,7 @@ def search_memories(body: SearchIn, db: Db, _: None = Depends(require_api)):
     tags = body.tags or filters.get("tags")
     top_k = body.top_k or body.limit or 8
     try:
-        query_vec = embed_text(body.query)
+        query_vec = embed_text(body.query, kind="query")
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"Embedding failed: {type(exc).__name__}") from exc
     distance = Memory.embedding.cosine_distance(query_vec).label("distance")
@@ -629,7 +643,14 @@ def ui_delete(memory_id: uuid.UUID, db: Db, _: None = Depends(require_ui)):
 @app.get("/graph", response_class=HTMLResponse)
 def ui_graph(request: Request, db: Db, _: None = Depends(require_ui)):
     return TEMPLATES.TemplateResponse(
-        request, "graph.html", {"category_labels": {c.slug: c.label for c in _cats(db)}}
+        request,
+        "graph.html",
+        {
+            "category_labels": {c.slug: c.label for c in _cats(db)},
+            "sim_min": round(GRAPH_MIN_SIM, 2),
+            "sim_start": round(min(GRAPH_MIN_SIM + SLIDER_STEP_UP, 0.99), 2),
+            "sim_max": round(min(GRAPH_MIN_SIM + 0.40, 1.0), 2),
+        },
     )
 
 

@@ -7,7 +7,6 @@ import httpx
 
 from .settings import settings
 
-EMBED_URL = "https://api.openai.com/v1/embeddings"
 log = logging.getLogger("memory.embeddings")
 
 
@@ -17,21 +16,42 @@ def content_hash(user_id: str, text: str) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def embed_text(text: str) -> list[float]:
-    if not settings.openai_api_key:
-        raise RuntimeError("OPENAI_API_KEY is not set")
+def _prefix(kind: str) -> str:
+    return settings.embed_query_prefix if kind == "query" else settings.embed_document_prefix
+
+
+def embed_many(texts: list[str], kind: str = "document") -> list[list[float]]:
+    """Embed with the local OpenAI-compatible endpoint.
+
+    ``kind`` is "query" for search text and "document" for stored facts, so models trained with
+    task prefixes get the right one. Fact-to-fact comparisons (dedup) use "document" on both sides.
+    """
+    if not texts:
+        return []
+    headers = {"Content-Type": "application/json"}
+    if settings.embed_api_key:
+        headers["Authorization"] = f"Bearer {settings.embed_api_key}"
     resp = httpx.post(
-        EMBED_URL,
-        headers={
-            "Authorization": f"Bearer {settings.openai_api_key}",
-            "Content-Type": "application/json",
-        },
-        json={"model": settings.openai_embed_model, "input": text},
-        timeout=30.0,
+        settings.embed_base_url.rstrip("/") + "/embeddings",
+        headers=headers,
+        json={"model": settings.embed_model, "input": [_prefix(kind) + t for t in texts]},
+        timeout=settings.embed_timeout_s,
     )
     resp.raise_for_status()
-    data = resp.json()
-    return data["data"][0]["embedding"]
+    data = sorted(resp.json()["data"], key=lambda d: d.get("index", 0))
+    vectors = [d["embedding"] for d in data]
+    if len(vectors) != len(texts):
+        raise RuntimeError(f"embedding server returned {len(vectors)} vectors for {len(texts)} inputs")
+    for v in vectors:
+        if len(v) != settings.embed_dim:
+            raise RuntimeError(
+                f"{settings.embed_model} returned {len(v)} dimensions, EMBED_DIM is {settings.embed_dim}"
+            )
+    return vectors
+
+
+def embed_text(text: str, kind: str = "document") -> list[float]:
+    return embed_many([text], kind)[0]
 
 
 def try_embed(text: str) -> list[float] | None:
@@ -39,7 +59,7 @@ def try_embed(text: str) -> list[float] | None:
     try:
         return embed_text(text)
     except Exception as exc:  # noqa: BLE001
-        log.warning("embedding failed, saving without vector: %s", type(exc).__name__)
+        log.warning("embedding failed, saving without vector: %s", exc)
         return None
 
 

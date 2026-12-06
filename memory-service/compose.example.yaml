@@ -1,6 +1,13 @@
 # Memory service for OpenAssist: API + web UI on 127.0.0.1:8890 only.
 # Copy to your stack directory as compose.yaml. Secrets: ./secrets/memory.env (mode 600, see memory.env.example).
 # All persistent data is under the stack directory (no named volumes).
+#
+# Everything runs locally. Postgres and the embedding server sit on an internal network with no
+# route to the internet; the API talks only to them and to your local chat model (LLM_BASE_URL).
+# The one exception is the one-off model download below, which sends no user data:
+#
+#   docker compose run --rm memory-embed-fetch     # once, before the first `up`
+#   docker compose up -d
 name: memory
 services:
   memory-api:
@@ -20,7 +27,11 @@ services:
     depends_on:
       memory-postgres:
         condition: service_healthy
-    networks: [memory]
+      memory-embed:
+        condition: service_started
+    # edge only carries the published port (an internal network can't publish one); llm reaches
+    # your chat model's container by name, e.g. LLM_BASE_URL=http://llama-server:8080/v1
+    networks: [memory, edge, llm]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
       interval: 15s
@@ -28,6 +39,46 @@ services:
       retries: 8
       start_period: 20s
     restart: unless-stopped
+  # Local embeddings: EmbeddingGemma (Gemma licence) on Hugging Face text-embeddings-inference,
+  # loaded from ./embed-data with no network access. Warm-up takes about a minute on CPU; writes
+  # made before it is ready are saved without a vector and embedded later.
+  # GPU: use ghcr.io/huggingface/text-embeddings-inference:1.8 (or a card-specific tag) and add
+  # --dtype=float32: EmbeddingGemma does not support float16, which is TEI's GPU default.
+  memory-embed:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+    container_name: memory-embed
+    command:
+      - --model-id=/data/embeddinggemma-300m
+    volumes:
+      - ./embed-data:/data:ro
+    networks: [memory]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:80/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 180s
+    restart: unless-stopped
+  # One-off download of the embedding model (~1.2 GB) into ./embed-data. The revision is pinned
+  # because new weights would quietly change every vector. To upgrade, change it here and the
+  # @revision in EMBED_MODEL (memory.env) together, run this again and restart: the API re-embeds.
+  memory-embed-fetch:
+    image: python:3.12-slim
+    profiles: [setup]
+    volumes:
+      - ./embed-data:/data
+    networks: [edge]
+    environment:
+      - HF_HUB_DISABLE_TELEMETRY=1
+    command:
+      - sh
+      - -c
+      - >-
+        pip install -q --root-user-action=ignore "huggingface_hub>=0.30,<2" &&
+        python -c 'from huggingface_hub import snapshot_download as d;
+        print(d("unsloth/embeddinggemma-300m", revision="bfa3c846ac738e62aa61806ef9112d34acb1dc5a",
+        local_dir="/data/embeddinggemma-300m",
+        allow_patterns=["*.json", "*.safetensors", "tokenizer.model", "*_Pooling/*", "*_Dense/*"]))'
   memory-postgres:
     image: pgvector/pgvector:0.8.7-pg17
     container_name: memory-postgres
@@ -45,3 +96,9 @@ services:
     restart: unless-stopped
 networks:
   memory:
+    internal: true
+  edge:
+  # the existing Docker network your local chat model runs on (see `docker network ls`)
+  llm:
+    external: true
+    name: CHANGE_ME
