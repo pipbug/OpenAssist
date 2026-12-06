@@ -13,7 +13,8 @@ Memories are private, so everything runs on your own hardware and no cloud API i
 - In `compose.example.yaml`, Postgres and the embedding server sit on an internal Docker network with no route to
   the internet. The API joins that network, `edge` (only to publish its port), and the network your chat model
   runs on. It makes no other outbound calls, and its start-up log shows the two endpoints it uses.
-- The only internet access is the one-off `memory-embed-fetch` model download, which sends no user data.
+- The only internet access is `memory-embed-fetch` downloading the embedding model on the first start (and after
+  a revision change). It sends no user data, and on later starts exits without touching the network.
 
 - API and web UI are served together on one port (`127.0.0.1:8890` in the example compose file).
   Put the UI behind a reverse proxy; tailnet-only is recommended.
@@ -94,9 +95,12 @@ network's `name:` to the Docker network your chat model runs on (`docker network
 from `memory.env.example` (mode 600; set `LLM_BASE_URL`) and, optionally, `config/extraction_policy.txt`. Then:
 
 ```sh
-docker compose run --rm memory-embed-fetch    # once: downloads the embedding model into ./embed-data
 docker compose build memory-api && docker compose up -d
 ```
+
+The first start downloads the embedding model (~1.2 GB) into `./embed-data` before `memory-embed` starts.
+`LLM_BASE_URL` must name the chat model's container (e.g. `http://llama-server:8080/v1`): inside the API
+container, `127.0.0.1` is the container itself.
 
 Rebuild and recreate only the API after a code change:
 

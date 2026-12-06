@@ -4,10 +4,8 @@
 #
 # Everything runs locally. Postgres and the embedding server sit on an internal network with no
 # route to the internet; the API talks only to them and to your local chat model (LLM_BASE_URL).
-# The one exception is the one-off model download below, which sends no user data:
-#
-#   docker compose run --rm memory-embed-fetch     # once, before the first `up`
-#   docker compose up -d
+# The one exception is memory-embed-fetch, which downloads the embedding model on the first `up`
+# (and after a revision change) and sends no user data. A plain `docker compose up -d` does it all.
 name: memory
 services:
   memory-api:
@@ -22,8 +20,8 @@ services:
     ports:
       - "127.0.0.1:8890:8000"
     volumes:
-      # optional extraction policy, editable without a rebuild
-      - ./config/extraction_policy.txt:/config/extraction_policy.txt:ro
+      # optional config/extraction_policy.txt, editable without a rebuild (built-in policy if absent)
+      - ./config:/config:ro
     depends_on:
       memory-postgres:
         condition: service_healthy
@@ -51,6 +49,9 @@ services:
       - --model-id=/data/embeddinggemma-300m
     volumes:
       - ./embed-data:/data:ro
+    depends_on:
+      memory-embed-fetch:
+        condition: service_completed_successfully
     networks: [memory]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:80/health"]
@@ -59,26 +60,38 @@ services:
       retries: 8
       start_period: 180s
     restart: unless-stopped
-  # One-off download of the embedding model (~1.2 GB) into ./embed-data. The revision is pinned
-  # because new weights would quietly change every vector. To upgrade, change it here and the
-  # @revision in EMBED_MODEL (memory.env) together, run this again and restart: the API re-embeds.
+  # Downloads the embedding model (~1.2 GB) into ./embed-data, then exits; memory-embed waits for it.
+  # On later starts it finds the pinned revision already there and exits at once, without network
+  # access. The revision is pinned because new weights would quietly change every vector. To upgrade,
+  # change EMBED_REVISION here and the @revision in EMBED_MODEL (memory.env) together, then
+  # `docker compose up -d`: it downloads the new weights and the API re-embeds every memory.
   memory-embed-fetch:
     image: python:3.12-slim
-    profiles: [setup]
+    container_name: memory-embed-fetch
     volumes:
       - ./embed-data:/data
     networks: [edge]
     environment:
+      - EMBED_REVISION=bfa3c846ac738e62aa61806ef9112d34acb1dc5a
       - HF_HUB_DISABLE_TELEMETRY=1
     command:
       - sh
       - -c
-      - >-
-        pip install -q --root-user-action=ignore "huggingface_hub>=0.30,<2" &&
-        python -c 'from huggingface_hub import snapshot_download as d;
-        print(d("unsloth/embeddinggemma-300m", revision="bfa3c846ac738e62aa61806ef9112d34acb1dc5a",
-        local_dir="/data/embeddinggemma-300m",
-        allow_patterns=["*.json", "*.safetensors", "tokenizer.model", "*_Pooling/*", "*_Dense/*"]))'
+      - |
+        set -e
+        dir=/data/embeddinggemma-300m
+        if [ "$$(cat "$$dir/.revision" 2>/dev/null)" = "$$EMBED_REVISION" ]; then
+          echo "embedding model $$EMBED_REVISION present"; exit 0
+        fi
+        pip install -q --root-user-action=ignore "huggingface_hub>=0.30,<2"
+        python -c '
+        import os
+        from huggingface_hub import snapshot_download
+        print(snapshot_download("unsloth/embeddinggemma-300m", revision=os.environ["EMBED_REVISION"],
+            local_dir="/data/embeddinggemma-300m",
+            allow_patterns=["*.json", "*.safetensors", "tokenizer.model", "*_Pooling/*", "*_Dense/*"]))'
+        echo "$$EMBED_REVISION" > "$$dir/.revision"
+    restart: "no"
   memory-postgres:
     image: pgvector/pgvector:0.8.7-pg17
     container_name: memory-postgres
